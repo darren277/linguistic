@@ -5,6 +5,7 @@ from urllib.parse import urlencode
 from fastapi import HTTPException
 
 from comprehend import budget, clarify, observation
+from attention import CORRECTION, remember, select
 
 HISTORY = re.compile(
     r"(?:have we (?:seen|encountered|had) (?:this|it|this problem|this issue) before|"
@@ -18,8 +19,14 @@ def resolve(request, state, parse, workspace):
     ws, key = request.workspace_id, str(request.request_id)
     focus = state["focus"]
     text = request.text.strip().rstrip("?.!").strip()
+    correction = CORRECTION.match(text)
+    if correction:
+        text = text[correction.end():].strip()
+        request = request.model_copy(update={"text": text})
     inherited = {}
     if HISTORY.fullmatch(text):
+        if focus.get("choices"):
+            return clarify(focus["clarification"]), focus
         if not focus.get("entity") or focus.get("awaiting_budget"):
             return clarify("Which entity and problem do you mean?"), focus
         query = urlencode({k: focus[k] for k in ("entity", "effect")})
@@ -31,6 +38,11 @@ def resolve(request, state, parse, workspace):
                                 f"Plans: {history['plans']}. Reported outcomes: {history['reported_outcomes']}."), focus
 
     profiles = workspace(f"/workspaces/{ws}/language-profiles")
+    if correction and not focus.get("observation_id") and not focus.get("awaiting_budget"):
+        return clarify("Which observation are you correcting?"), focus
+    selected = select(text, focus, profiles, key, bool(correction))
+    if selected:
+        return selected
     if LIMIT.fullmatch(text) and budget(text) is not None:
         rows = [r for r in profiles if r["id"] == focus.get("profile_id")]
         if len(rows) != 1:
@@ -43,12 +55,21 @@ def resolve(request, state, parse, workspace):
         incident = key
         if result["status"] != "ready":
             pending_focus = result.pop("_focus", {})
+            if correction and pending_focus and focus.get("observation_id"):
+                pending_focus["corrects"] = focus["observation_id"]
             return result, pending_focus
 
     content = result["observation"]["data"]["content"]
     language = content["language"]
     language.update(conversation_id=request.conversation_id, incident_id=incident, inherited=inherited)
-    result.update(inherited=inherited, incident_id=incident, hypothetical=incident != key)
+    corrects = focus.get("observation_id") if correction else None
+    if focus.get("awaiting_budget") and inherited:
+        corrects = focus.get("corrects")
+    if corrects:
+        language["corrects"] = result["corrects"] = corrects
+        if language["profile_id"] == focus.get("profile_id") and focus.get("incident_id"):
+            incident = language["incident_id"] = focus["incident_id"]
+    result.update(inherited=inherited, incident_id=incident, hypothetical=incident != key and not corrects)
     sources = dict.fromkeys(("entity", "effect", "profile_id", "budget"), key)
     return result, dict(entity=content["entity"], effect=content["explain"]["effect"],
                         profile_id=language["profile_id"], semantic=language.get("semantic"),
@@ -70,6 +91,7 @@ def converse(request, preview, workspace, parse, follow):
         if state["pending"] or request.expected_revision not in (None, rev):
             raise HTTPException(409, "Conversation busy or stale revision")
         result, focus = resolve(request, state, parse, workspace)
+        focus = remember(state["focus"], focus)
         if result["status"] == "needs_clarification":
             focus = {**focus, "clarification": result["question"], "clarification_id": str(request.request_id)}
         result.update(revision=rev if preview else rev + 1, conversation_id=request.conversation_id)
