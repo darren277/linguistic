@@ -1,5 +1,7 @@
 import json
 import time
+from dialogue import converse
+from itertools import chain as sequence
 from comprehend import Question, draft, chain
 import os
 from urllib.error import HTTPError
@@ -125,7 +127,12 @@ def recall(ws, entity, phrase):
 
 @app.post("/comprehend")
 def comprehend(request: Question):
-    profiles = workspace(f"/workspaces/{request.workspace_id}/language-profiles")
+    if request.conversation_id:
+        return converse(request, True, workspace, parse, follow)
+    return parse(request, workspace(f"/workspaces/{request.workspace_id}/language-profiles"))
+
+
+def parse(request, profiles):
     try:
         return draft(request, profiles, choose, recall)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
@@ -134,14 +141,19 @@ def comprehend(request: Question):
 
 @app.post("/ask")
 def ask(request: Question):
+    if request.conversation_id:
+        return converse(request, False, workspace, parse, follow)
     result = comprehend(request)
     if result["status"] != "ready":
         return result
-    submitted = workspace("/items", result["observation"])
-    if submitted["status"] == "deferred":
-        return {**result, "status": "deferred"}
+    return follow(request, result)
+
+
+def follow(request, result):
+    if not request.conversation_id:
+        workspace("/items", result["observation"])
     deadline = time.monotonic() + 25
-    for operation, key in chain(request):
+    for operation, key in sequence([("observation", request.request_id)], chain(request)):
         while True:
             row = workspace(f"/workspaces/{request.workspace_id}/items/{key}", optional=True)
             if row and row["status"] != "pending":
@@ -154,7 +166,7 @@ def ask(request: Question):
         content = row["event"]["data"]["content"]
         if operation == "ontology" and content["noisy_or"]["status"] != "ready":
             return {**result, "status": "blocked", "reason": content["noisy_or"]["status"],
-                    "missing": content["noisy_or"].get("missing", []), "reflection_id": key}
+                    "missing": content["noisy_or"].get("missing", []), "reflection_id": str(key)}
         if operation == "inference" and content["routing"]["selected"] != "optimize":
             return {**result, "status": "blocked", "reason": content["routing"]["reason"]}
     answer = explain(Explain(workspace_id=request.workspace_id, plan_id=key))

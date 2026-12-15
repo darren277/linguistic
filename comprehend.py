@@ -9,6 +9,8 @@ class Question(BaseModel, extra="forbid"):
     workspace_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
     text: str = Field(min_length=1, max_length=1000, pattern=r"\S")
     request_id: UUID
+    conversation_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,100}$")
+    expected_revision: int | None = Field(default=None, ge=0)
 
 
 def clarify(question):
@@ -67,7 +69,7 @@ def draft(request, profiles, choose, recall=None):
     for label in sorted(entities[entity], key=len, reverse=True):
         remainder = term_pattern(label).sub(" ", remainder)
     amount = budget(remainder)
-    if amount is None:
+    if amount is None and (not request.conversation_id or re.search(r"[$€£¥\d]", remainder)):
         return clarify("What is the single spending limit in whole units, for example $100?")
     if not re.search(r"\b(should|recommend|investigate|check|inspect|prioritize|suggest)\b", text, re.I) or re.search(
             r"\b(no|never|without|ignore|hypothetical|if|[a-z]+n['’]t|stopped)\b", text, re.I):
@@ -97,10 +99,21 @@ def draft(request, profiles, choose, recall=None):
         {"intent": ["recommend", "unclear"]})
     if selection["intent"] != "recommend":
         return clarify("Are you asking for an action recommendation for this observation?")
+    if amount is None:
+        result = clarify("What is the single spending limit in whole units, for example $100?")
+        result["_focus"] = dict(entity=entity, effect=profile["explain"]["effect"],
+                                profile_id=row["id"], semantic=semantic, awaiting_budget=True,
+                                sources=dict.fromkeys(("entity", "effect", "profile_id"), str(request.request_id)))
+        return result
+    return observation(request, row, amount, semantic)
+
+
+def observation(request, row, amount, semantic):
+    profile = row["profile"]
     content = {"entity": profile["entity"], "explain": profile["explain"],
                "decision": {"budget": amount, "actions": profile["actions"]},
                "executive": {"mode": "adaptive", "max_stages": 3},
-               "language": {"intent": selection["intent"], "profile_id": row["id"]}}
+               "language": {"intent": "recommend", "profile_id": row["id"]}}
     if semantic:
         content["language"]["semantic"] = semantic
     obs = {"id": str(request.request_id), "workspace_id": request.workspace_id,
