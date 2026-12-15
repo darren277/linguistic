@@ -1,0 +1,84 @@
+"""Bounded English follow-ups over a revisioned workspace focus."""
+import re
+from urllib.parse import urlencode
+
+from fastapi import HTTPException
+
+from comprehend import budget, clarify, observation
+
+HISTORY = re.compile(
+    r"(?:have we (?:seen|encountered|had) (?:this|it|this problem|this issue) before|"
+    r"(?:show (?:me )?)?(?:the )?history(?: of this problem)?)", re.I)
+LIMIT = re.compile(
+    r"(?:what if (?:we (?:only )?have |the budget is )?|what about |"
+    r"(?:a )?budget(?: of| is|:)? |we (?:only )?have |only |up to )?\$\s*\d+", re.I)
+
+
+def resolve(request, state, parse, workspace):
+    ws, key = request.workspace_id, str(request.request_id)
+    focus = state["focus"]
+    text = request.text.strip().rstrip("?.!").strip()
+    inherited = {}
+    if HISTORY.fullmatch(text):
+        if not focus.get("entity") or focus.get("awaiting_budget"):
+            return clarify("Which entity and problem do you mean?"), focus
+        query = urlencode({k: focus[k] for k in ("entity", "effect")})
+        query += "&current=" + focus["incident_id"]
+        history = workspace(f"/workspaces/{ws}/incident-history?{query}")
+        return dict(status="history", **history, entity=focus["entity"], effect=focus["effect"],
+                    inherited={k: focus["sources"][k] for k in ("entity", "effect")},
+                    explanation=f"Other matching incidents: {history['other_incidents']}. Total incidents with plans: {history['incidents']}. "
+                                f"Plans: {history['plans']}. Reported outcomes: {history['reported_outcomes']}."), focus
+
+    profiles = workspace(f"/workspaces/{ws}/language-profiles")
+    if LIMIT.fullmatch(text) and budget(text) is not None:
+        rows = [r for r in profiles if r["id"] == focus.get("profile_id")]
+        if len(rows) != 1:
+            return clarify("Please specify the machine, observed condition and budget."), {}
+        inherited = {k: focus["sources"][k] for k in ("entity", "effect", "profile_id")}
+        result = observation(request, rows[0], budget(text), focus.get("semantic"))
+        incident = key if focus.get("awaiting_budget") else focus["incident_id"]
+    else:
+        result = parse(request, profiles)
+        incident = key
+        if result["status"] != "ready":
+            pending_focus = result.pop("_focus", {})
+            return result, pending_focus
+
+    content = result["observation"]["data"]["content"]
+    language = content["language"]
+    language.update(conversation_id=request.conversation_id, incident_id=incident, inherited=inherited)
+    result.update(inherited=inherited, incident_id=incident, hypothetical=incident != key)
+    sources = dict.fromkeys(("entity", "effect", "profile_id", "budget"), key)
+    return result, dict(entity=content["entity"], effect=content["explain"]["effect"],
+                        profile_id=language["profile_id"], semantic=language.get("semantic"),
+                        budget=content["decision"]["budget"], sources={**sources, **inherited},
+                        observation_id=key, incident_id=incident)
+
+
+def converse(request, preview, workspace, parse, follow):
+    root = f"/workspaces/{request.workspace_id}/conversations/{request.conversation_id}"
+    path = f"{root}/turns/{request.request_id}"
+    question = request.model_dump(mode="json")
+    state = workspace(root)
+    turn = workspace(path)
+    if turn:
+        if turn["question"] != question:
+            raise HTTPException(409, "Changed request")
+    else:
+        rev = state["revision"]
+        if state["pending"] or request.expected_revision not in (None, rev):
+            raise HTTPException(409, "Conversation busy or stale revision")
+        result, focus = resolve(request, state, parse, workspace)
+        if result["status"] == "needs_clarification":
+            focus = {**focus, "clarification": result["question"], "clarification_id": str(request.request_id)}
+        result.update(revision=rev if preview else rev + 1, conversation_id=request.conversation_id)
+        if preview:
+            return result
+        turn = workspace(path, dict(question=question, revision=rev, result=result, focus=focus))
+    if preview or not turn["pending"]:
+        return turn["result"]
+    result = follow(request, turn["result"])
+    if result["status"] == "pending":
+        return result
+    return workspace(path + "/complete", {"result": result})
