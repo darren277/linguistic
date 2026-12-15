@@ -1,6 +1,6 @@
 # Linguistic
 
-A read-only English explanation service for ModularAI decision episodes.
+An English decision request and explanation service for ModularAI decision episodes.
 Run the language profile from the sibling ModularAI repository.
 
 ~~~powershell
@@ -29,7 +29,7 @@ and start uvicorn app:app. Configure WORKSPACE_URL, LLM_BASE_URL (including
 /v1), LLM_MODEL and optional LLM_API_KEY. The provider must support Chat
 Completions with strict JSON schema. A remote provider receives candidate
 sentences including action names, observed effects and financial or outcome
-values. Use only with authorization. No model tools or workspace writes.
+values. Use only with authorization. The model has no tools. Only /ask can submit observations.
 
 Missing plans return 404, inconsistent traces return 422 and upstream failures
 or invalid model output return 502. The service limits upstream responses to
@@ -41,3 +41,67 @@ ModularAI's composition_smoke.py --decision --simulation --routing.
 ~~~powershell
 docker compose --profile language exec -T linguistic python smoke.py <workspace_id>
 ~~~
+
+## Natural-language decision requests
+
+Run from ModularAI with the sibling linguistic repository present. The
+smoke test creates synthetic workspaces and prints the working workspace ID.
+
+~~~powershell
+docker compose --profile simulation --profile language up -d --build
+docker compose --profile language exec -T linguistic python cycle_smoke.py
+~~~
+
+Use the printed ID for $ws and keep the request ID stable for retries.
+
+~~~powershell
+$body = @{
+  workspace_id = $ws
+  request_id = [guid]::NewGuid().ToString()
+  text = 'Machine 42 has started vibrating excessively. We have a maintenance budget of $100. What should we investigate first?'
+} | ConvertTo-Json
+$base = 'http://127.0.0.1:18082'
+Invoke-RestMethod "$base/comprehend" -Method Post -ContentType application/json -Body $body
+$answer = Invoke-RestMethod "$base/ask" -Method Post -ContentType application/json -Body $body
+$answer.explanation
+$answer.claims
+~~~
+
+POST /comprehend previews a recommendation request without writes. POST /ask
+reinterprets the text, submits a ready observation and follows the exact
+observation → reflection → belief → plan chain to POST /explain logic.
+It can create evidence goals but never executes the recommended action.
+A pending response after 25 seconds of polling can be retried with the
+same body. Use a new request ID for changed inputs. Conflicting observation
+content returns 409. A blocked response points to a reasoning gap.
+A needs_clarification response creates no observation.
+
+Configure a workspace by submitting calibrated causal facts and a
+constraint.v1 item via POST /items. Example constraint data.content follows.
+
+~~~json
+{
+  "language_profile": {
+    "entity": "Machine 42",
+    "aliases": ["vibrating excessively", "excessive vibration"],
+    "explain": {"effect": "excess vibration", "leak": 0.02},
+    "actions": [
+      {"name": "Check alignment", "cause": "misalignment", "cost": 70,
+       "if_present": 500, "if_absent": 0}
+    ]
+  }
+}
+~~~
+
+GET /workspaces/{workspace_id}/language-profiles returns selected profiles
+(up to 32). Use distinct effects or workspaces where different entities have
+different causal models. The ontology matches by effect within a workspace.
+Use trusted profiles with comparable payoffs and costs in one unit.
+
+The parser requires one named entity, a configured effect or alias, an
+English recommendation request and one explicit whole-unit budget. Qwen
+classifies intent after deterministic matching. Arbitrary paraphrases,
+currency conversion and multiple objectives are outside this version.
+The model receives the question and matched labels. The observation stores
+structured fields and the profile reference. Keep the service on a trusted
+network and review provider settings before sending sensitive questions.
