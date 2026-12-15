@@ -121,3 +121,29 @@ The observation records the matched term, similarity, encoder and supporting
 fact IDs under data.content.language.semantic. The score is a retrieval
 heuristic. Missing or uncertain matches prompt clarification. A preview
 can populate the vector cache without submitting an observation.
+
+## Conversation turns
+
+Add a stable conversation_id (1–100 letters, digits, underscores or hyphens)
+to /ask or /comprehend. Omit it for independent questions. Each new turn
+needs a fresh request_id UUID. The optional expected_revision starts at 0.
+Preview returns the current revision without writing. Each accepted /ask
+advances it once, including clarification and history turns.
+
+Try these in order in a cycle_smoke workspace with semantic recall enabled.
+
+1. Machine 42 is shaking. We have a budget of $100. What should we investigate first?
+2. What if we only have $50?
+3. Have we encountered this problem before?
+
+An explicit new case needs its own budget. Answer a missing budget with
+a single amount like $50. A budget change after a decision creates a new
+observation with the same incident_id. inherited maps fields to request IDs.
+History lists up to 20 recent matching plans with citations and counts all
+matching incidents and reports across the workspace. A report can be a deferral.
+
+Retry pending calls with the identical body. A busy conversation, stale
+revision or changed retry returns 409. GET the workspace API at
+/workspaces/{workspace_id}/conversations/{conversation_id} to see revision,
+pending request ID and focus. A completed retry returns its saved answer.
+These are constrained English patterns. Ambiguous requests can clear focus.
