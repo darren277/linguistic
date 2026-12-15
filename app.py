@@ -111,11 +111,23 @@ def workspace(path, payload=None, optional=False):
         raise HTTPException(502, "Workspace unavailable")
 
 
+def recall(ws, entity, phrase):
+    url = os.getenv("SEMANTIC_URL")
+    if not url:
+        return None
+    body = {"workspace_id": ws, "entity": entity, "text": phrase, "limit": 2}
+    try:
+        return read(Request(url.rstrip("/") + "/recall", json.dumps(body).encode(),
+                            {"Content-Type": "application/json"}), 30)
+    except (OSError, ValueError):
+        return None
+
+
 @app.post("/comprehend")
 def comprehend(request: Question):
     profiles = workspace(f"/workspaces/{request.workspace_id}/language-profiles")
     try:
-        return draft(request, profiles, choose)
+        return draft(request, profiles, choose, recall)
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         raise HTTPException(502, "Invalid language profile or model response")
 
