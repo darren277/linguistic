@@ -105,3 +105,19 @@ currency conversion and multiple objectives are outside this version.
 The model receives the question and matched labels. The observation stores
 structured fields and the profile reference. Keep the service on a trusted
 network and review provider settings before sending sensitive questions.
+
+## Semantic fallback
+
+Run ModularAI with the semantic, language and simulation profiles to enable
+semantic recall. Set SEMANTIC_URL to the recall service base URL if running
+standalone. Exact matches continue to work without it.
+
+Entity names and optional entity_aliases are matched explicitly. If the
+effect has no literal match, the service sends the symptom phrase, canonical
+entity and workspace ID to POST /recall. Put the observation first, for
+example "Machine 42 is shaking. We have a budget of $100. What should we
+investigate first?" A unique supported result supplies the existing profile.
+The observation records the matched term, similarity, encoder and supporting
+fact IDs under data.content.language.semantic. The score is a retrieval
+heuristic. Missing or uncertain matches prompt clarification. A preview
+can populate the vector cache without submitting an observation.
