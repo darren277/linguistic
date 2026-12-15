@@ -39,28 +39,56 @@ def budget(text):
     return int(amounts[0])
 
 
-def draft(request, profiles, choose):
+def symptom(text):
+    # Isolate the observed condition from the spending constraint and question.
+    phrase = re.split(r"[.!?;,]|\$|\b(?:budget|with|what|which|please|we have)\b", text, 1, re.I)[0]
+    return re.sub(r"^(?:(?:the|is|has|started|been|keeps|there's|there|in|on)\s+)+",
+                  "", phrase.strip(), flags=re.I).strip()
+
+
+def draft(request, profiles, choose, recall=None):
     text = request.text
     if not profiles:
         return clarify("Which workspace has a configured decision profile for this problem?")
     matches = []
-    entities = set()
+    entities = {}
     for row in profiles:
         p = row["profile"]
-        if mentions(text, p["entity"]):
-            entities.add(p["entity"])
-            if any(mentions(text, term) for term in [p["explain"]["effect"], *p["aliases"]]):
-                matches.append(row)
-    if len(entities) != 1 or len(matches) != 1:
+        for label in [p["entity"], *p.get("entity_aliases", [])]:
+            if mentions(text, label):
+                entities.setdefault(p["entity"], set()).add(label)
+                if any(mentions(text, term) for term in [p["explain"]["effect"], *p["aliases"]]):
+                    matches.append(row)
+                break
+    if len(entities) != 1 or len(matches) > 1:
         return clarify("Which single configured entity and observed effect should I investigate?")
-    row, = matches
-    profile = row["profile"]
-    amount = budget(term_pattern(profile["entity"]).sub(" ", text))
+    entity, = entities
+    remainder = text
+    for label in sorted(entities[entity], key=len, reverse=True):
+        remainder = term_pattern(label).sub(" ", remainder)
+    amount = budget(remainder)
     if amount is None:
         return clarify("What is the single spending limit in whole units, for example $100?")
     if not re.search(r"\b(should|recommend|investigate|check|inspect|prioritize|suggest)\b", text, re.I) or re.search(
             r"\b(no|never|without|ignore|hypothetical|if|[a-z]+n['’]t|stopped)\b", text, re.I):
         return clarify("Please state a current observation and ask which action to take.")
+    semantic = None
+    if not matches:
+        phrase = symptom(remainder)
+        result = recall(request.workspace_id, entity, phrase) if recall and 2 <= len(phrase) <= 200 else None
+        if not result or result["status"] != "matched":
+            return clarify(f"Which observed condition should I investigate for {entity}?")
+        best = result["matches"][0]
+        matches = [r for r in profiles if r["id"] == best["profile_id"]
+                   and r["profile"]["entity"] == entity
+                   and r["profile"]["explain"]["effect"] == best["concept"]]
+        if len(matches) != 1 or best["associations"]["status"] != "supported":
+            return clarify(f"Which supported causal model should I use for {entity}?")
+        semantic = {"encoder": result["encoder"], "score": round(best["score"], 5),
+                    "matched_term": best["matched_term"], "supports": sorted({
+                        key for link in best["associations"]["matches"] for key in link["supports"]})}
+    row, = matches
+    profile = row["profile"]
     selection = choose(
         "Classify the user's request. Choose recommend for an observed problem asking "
         "what to check or do first. Choose unclear for negation, speculation or unrelated "
@@ -73,6 +101,8 @@ def draft(request, profiles, choose):
                "decision": {"budget": amount, "actions": profile["actions"]},
                "executive": {"mode": "adaptive", "max_stages": 3},
                "language": {"intent": selection["intent"], "profile_id": row["id"]}}
+    if semantic:
+        content["language"]["semantic"] = semantic
     obs = {"id": str(request.request_id), "workspace_id": request.workspace_id,
            "type": "observation.v1", "source": "linguistic",
            "data": {"content": content, "derived_from": [row["id"]]}}
