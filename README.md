@@ -147,3 +147,22 @@ revision or changed retry returns 409. GET the workspace API at
 /workspaces/{workspace_id}/conversations/{conversation_id} to see revision,
 pending request ID and focus. A completed retry returns its saved answer.
 These are constrained English patterns. Ambiguous requests can clear focus.
+
+### Switching and correcting a topic
+
+The adapter remembers the active profile and one previous distinct incident
+in the same conversation. Use configured names, aliases and conditions.
+
+- “Actually, I meant $50” creates a linked correction with corrects set to
+  the earlier observation ID. A same-profile correction keeps the incident.
+  Both plans remain available. No reported outcome is changed.
+- “What about Press B?” asks for a condition. “Excessive vibration” then
+  asks for a fresh budget. “I meant Machine 43” can reuse the current
+  condition if the new profile uniquely supports it, with a fresh budget.
+- “Back to Machine 42” or “the other machine” returns focused without
+  planning. A shared condition can prompt a choice. Name one machine
+  before supplying an amount or asking about history.
+
+Short references use a bounded English grammar in attention.py. Full
+decision requests still go through comprehend.py. See the ModularAI
+conversation_smoke.py test without arguments for the two-machine trial.
