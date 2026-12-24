@@ -152,8 +152,10 @@ def ask(request: Question):
 def follow(request, result):
     if not request.conversation_id:
         workspace("/items", result["observation"])
+    simulate = "simulation" in result["observation"]["data"]["content"]
+    route = "simulate_then_optimize" if simulate else "optimize"
     deadline = time.monotonic() + 25
-    for operation, key in sequence([("observation", request.request_id)], chain(request)):
+    for operation, key in sequence([("observation", request.request_id)], chain(request, simulate)):
         while True:
             row = workspace(f"/workspaces/{request.workspace_id}/items/{key}", optional=True)
             if row and row["status"] != "pending":
@@ -167,7 +169,9 @@ def follow(request, result):
         if operation == "ontology" and content["noisy_or"]["status"] != "ready":
             return {**result, "status": "blocked", "reason": content["noisy_or"]["status"],
                     "missing": content["noisy_or"].get("missing", []), "reflection_id": str(key)}
-        if operation == "inference" and content["routing"]["selected"] != "optimize":
+        if operation == "inference" and content["routing"]["selected"] != route:
             return {**result, "status": "blocked", "reason": content["routing"]["reason"]}
+        if operation == "simulation" and row["event"]["type"] != "prediction.v1":
+            return {**result, "status": "blocked", "reason": content["simulation"]["status"]}
     answer = explain(Explain(workspace_id=request.workspace_id, plan_id=key))
     return {**result, **answer, "status": "answered"}

@@ -17,6 +17,11 @@ def clarify(question):
     return {"status": "needs_clarification", "question": question}
 
 
+def unsimulated(entity):
+    return clarify(f"No simulation scenario is configured for {entity}. "
+                   "Should I use the recorded payoffs? If so, ask again without simulation.")
+
+
 def term_pattern(term):
     pattern = r"[\s_-]+".join(re.escape(word) for word in re.split(r"[\s_-]+", term.strip()))
     return re.compile(r"(?<!\w)" + pattern + r"(?!\w)", re.I)
@@ -69,6 +74,7 @@ def draft(request, profiles, choose, recall=None):
     for label in sorted(entities[entity], key=len, reverse=True):
         remainder = term_pattern(label).sub(" ", remainder)
     amount = budget(remainder)
+    simulate = re.search(r"\bsimulat(?:e|ing|ions?)\b", remainder, re.I) is not None
     if amount is None and (not request.conversation_id or re.search(r"[$€£¥\d]", remainder)):
         return clarify("What is the single spending limit in whole units, for example $100?")
     if not re.search(r"\b(should|recommend|investigate|check|inspect|prioritize|suggest)\b", text, re.I) or re.search(
@@ -99,21 +105,28 @@ def draft(request, profiles, choose, recall=None):
         {"intent": ["recommend", "unclear"]})
     if selection["intent"] != "recommend":
         return clarify("Are you asking for an action recommendation for this observation?")
+    if simulate and not profile.get("scenario"):
+        return unsimulated(entity)
     if amount is None:
         result = clarify("What is the single spending limit in whole units, for example $100?")
         result["_focus"] = dict(entity=entity, effect=profile["explain"]["effect"],
-                                profile_id=row["id"], semantic=semantic, awaiting_budget=True,
+                                profile_id=row["id"], semantic=semantic, awaiting_budget=True, simulate=simulate,
                                 sources=dict.fromkeys(("entity", "effect", "profile_id"), str(request.request_id)))
         return result
-    return observation(request, row, amount, semantic)
+    return observation(request, row, amount, semantic, simulate)
 
 
-def observation(request, row, amount, semantic):
+def observation(request, row, amount, semantic, simulate=False):
     profile = row["profile"]
     content = {"entity": profile["entity"], "explain": profile["explain"],
                "decision": {"budget": amount, "actions": profile["actions"]},
                "executive": {"mode": "adaptive", "max_stages": 3},
                "language": {"intent": "recommend", "profile_id": row["id"]}}
+    if simulate:
+        # Simulated payoffs replace the recorded ones and need the fourth stage.
+        del content["decision"]
+        content["simulation"] = {"budget": amount, "scenario": profile["scenario"]}
+        content["executive"]["max_stages"] = 4
     if semantic:
         content["language"]["semantic"] = semantic
     obs = {"id": str(request.request_id), "workspace_id": request.workspace_id,
@@ -122,8 +135,8 @@ def observation(request, row, amount, semantic):
     return {"status": "ready", "observation": obs}
 
 
-def chain(request):
+def chain(request, simulate=False):
     parent = request.request_id
-    for operation in ("ontology", "inference", "decision"):
+    for operation in ("ontology", "inference", *(["simulation"] if simulate else []), "decision"):
         parent = uuid5(NAMESPACE_URL, f"modularai:{operation}:v1:{request.workspace_id}:{parent}")
         yield operation, parent

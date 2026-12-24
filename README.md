@@ -106,6 +106,29 @@ The model receives the question and matched labels. The observation stores
 structured fields and the profile reference. Keep the service on a trusted
 network and review provider settings before sending sensitive questions.
 
+### Simulate before recommending
+
+Add an optional scenario to the language profile to allow simulation. Its
+actions must repeat the profile's names, causes and costs. The remaining
+fields follow the forward simulation service.
+
+~~~json
+"scenario": {
+  "horizon": 24, "trials": 2000, "seed": 42,
+  "actions": [
+    {"name": "Check alignment", "cause": "misalignment", "cost": 70,
+     "loss": 800, "mean_time_to_loss": 12, "delay": 22, "duration": [1, 3],
+     "effectiveness": 0.9, "disruption_per_time": 4}
+  ]
+}
+~~~
+
+Mention simulation in a full request, or follow up in a conversation with
+"Can you simulate those options before recommending one?" The observation then
+carries simulation instead of decision and simulated payoffs replace
+if_present and if_absent. Later budget changes stay simulated until a new
+full request. A profile without a scenario prompts clarification.
+
 ## Semantic fallback
 
 Run ModularAI with the semantic, language and simulation profiles to enable

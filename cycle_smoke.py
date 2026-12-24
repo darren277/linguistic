@@ -22,16 +22,22 @@ def submit(kind, content):
 
 effect = "excess vibration"
 actions = []
+timed = []
 for name, cause, cost, payoff, prior, strength in [
         ("Check alignment", "misalignment", 70, 500, .12, .7),
         ("Check balance", "imbalance", 20, 300, .08, .6),
         ("Inspect bearing", "bearing failure", 40, 300, .05, .9)]:
     actions.append(dict(name=name, cause=cause, cost=cost, if_present=payoff, if_absent=0))
+    # Alignment waits for a specialist, so simulation can change the recommendation.
+    timed.append(dict(name=name, cause=cause, cost=cost, loss=800, mean_time_to_loss=12,
+                      delay=22 if cause == "misalignment" else 1, duration=[1, 3],
+                      effectiveness=.9, disruption_per_time=4))
     submit("fact.v1", dict(triple=dict(subject=cause, predicate="causes", object=effect),
                            noisy_or=dict(prior=prior, strength=strength)))
 submit("constraint.v1", dict(language_profile=dict(entity="Machine 42",
        aliases=["vibrating excessively", "excessive vibration"],
-       explain=dict(effect=effect, leak=.02), actions=actions)))
+       explain=dict(effect=effect, leak=.02), actions=actions,
+       scenario=dict(horizon=24, trials=2000, seed=42, actions=timed))))
 for _ in range(80):
     rows = workspace(root + "/items")
     if len(rows) == 4 and all(r["status"] == "selected" for r in rows):

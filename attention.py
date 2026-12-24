@@ -11,7 +11,7 @@ FIELDS = ("entity", "effect", "profile_id")
 
 def topic(focus):
     return {k: focus[k] for k in ("entity", "effect", "profile_id", "sources", "incident_id",
-                                   "observation_id", "plan_id", "semantic") if k in focus}
+                                   "observation_id", "plan_id", "semantic", "simulate") if k in focus}
 
 
 def recent(focus):

@@ -4,7 +4,7 @@ from urllib.parse import urlencode
 
 from fastapi import HTTPException
 
-from comprehend import budget, clarify, observation
+from comprehend import budget, clarify, observation, unsimulated
 from attention import CORRECTION, remember, select
 
 HISTORY = re.compile(
@@ -13,6 +13,12 @@ HISTORY = re.compile(
 LIMIT = re.compile(
     r"(?:what if (?:we (?:only )?have |the budget is )?|what about |"
     r"(?:a )?budget(?: of| is|:)? |we (?:only )?have |only |up to )?\$\s*\d+", re.I)
+
+SIMULATE = re.compile(
+    r"(?:(?:please|can you|could you|now) )*(?:simulate|run (?:a |the )?simulations?(?: (?:of|on|for|with))?)"
+    r"(?: (?:it|this|that|them|these|those|the))?(?: (?:options|actions|choices))?"
+    r"(?: first| before (?:you )?(?:recommend(?:ing)?|choos(?:e|ing)|decid(?:e|ing))(?: (?:one|an action))?)?"
+    r"(?:,? please)?", re.I)
 
 
 def resolve(request, state, parse, workspace):
@@ -43,12 +49,25 @@ def resolve(request, state, parse, workspace):
     selected = select(text, focus, profiles, key, bool(correction))
     if selected:
         return selected
-    if LIMIT.fullmatch(text) and budget(text) is not None:
+    simulate = SIMULATE.fullmatch(text) is not None
+    if simulate and focus.get("choices"):
+        return clarify(focus["clarification"]), focus
+    if simulate or (LIMIT.fullmatch(text) and budget(text) is not None):
         rows = [r for r in profiles if r["id"] == focus.get("profile_id")]
         if len(rows) != 1:
             return clarify("Please specify the machine, observed condition and budget."), {}
         inherited = {k: focus["sources"][k] for k in ("entity", "effect", "profile_id")}
-        result = observation(request, rows[0], budget(text), focus.get("semantic"))
+        amount = budget(text)
+        if simulate:
+            if not rows[0]["profile"].get("scenario"):
+                return unsimulated(focus["entity"]), focus
+            amount = focus.get("budget")
+            if amount is None:
+                return clarify("What is the single spending limit in whole units, for example $100?"), {
+                    **focus, "simulate": True}
+            inherited["budget"] = focus["sources"]["budget"]
+        result = observation(request, rows[0], amount, focus.get("semantic"),
+                             simulate or focus.get("simulate", False))
         incident = key if focus.get("awaiting_budget") else focus["incident_id"]
     else:
         result = parse(request, profiles)
@@ -73,7 +92,8 @@ def resolve(request, state, parse, workspace):
     sources = dict.fromkeys(("entity", "effect", "profile_id", "budget"), key)
     return result, dict(entity=content["entity"], effect=content["explain"]["effect"],
                         profile_id=language["profile_id"], semantic=language.get("semantic"),
-                        budget=content["decision"]["budget"], sources={**sources, **inherited},
+                        budget=(content.get("simulation") or content["decision"])["budget"],
+                        simulate="simulation" in content, sources={**sources, **inherited},
                         observation_id=key, incident_id=incident)
 
 
