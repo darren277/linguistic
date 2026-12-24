@@ -39,7 +39,7 @@ def read(request, timeout):
 
 def compose(lines):
     # Decode a sentence plan. Neither IDs nor numerical values come from model output.
-    choices = {k: v["variants"] for k, v in lines.items() if not k.startswith("option_")}
+    choices = {k: v["variants"] for k, v in lines.items() if not k.startswith(("option_", "findings"))}
     fields = {"order": ["decision_first", "evidence_first"]}
     fields.update({k: [str(i) for i in range(len(v))] for k, v in choices.items()})
     system = ("Edit a plain English explanation. Choose decision_first for actionable plans "
@@ -50,6 +50,8 @@ def compose(lines):
     order = ["decision", "method", "evidence"]
     if plan["order"] == "evidence_first":
         order.reverse()
+    if "findings" in lines:
+        order.insert(order.index("evidence") + 1, "findings")
     order.extend(k for k in lines if k.startswith("option_"))
     order.append("outcome")
     return [{"section": k, "text": lines[k]["variants"][int(plan.get(k, "0"))],

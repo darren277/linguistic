@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from comprehend import budget, clarify, observation, unsimulated
 from attention import CORRECTION, remember, select
+from findings import RESEMBLES, RETRACT, causes, follow_up, tidy
 
 HISTORY = re.compile(
     r"(?:have we (?:seen|encountered|had) (?:this|it|this problem|this issue) before|"
@@ -46,29 +47,39 @@ def resolve(request, state, parse, workspace):
     profiles = workspace(f"/workspaces/{ws}/language-profiles")
     if correction and not focus.get("observation_id") and not focus.get("awaiting_budget"):
         return clarify("Which observation are you correcting?"), focus
-    selected = select(text, focus, profiles, key, bool(correction))
+    current = next((r["profile"] for r in profiles if r["id"] == focus.get("profile_id")), None)
+    news = None
+    if current and not focus.get("choices"):
+        news = {} if RETRACT.fullmatch(tidy(text)) else follow_up(text, current)
+    selected = select(text, focus, profiles, key, bool(correction)) if news is None else None
     if selected:
         return selected
     simulate = SIMULATE.fullmatch(text) is not None
     if simulate and focus.get("choices"):
         return clarify(focus["clarification"]), focus
-    if simulate or (LIMIT.fullmatch(text) and budget(text) is not None):
+    if news is not None or simulate or (LIMIT.fullmatch(text) and budget(text) is not None):
         rows = [r for r in profiles if r["id"] == focus.get("profile_id")]
         if len(rows) != 1:
             return clarify("Please specify the machine, observed condition and budget."), {}
         inherited = {k: focus["sources"][k] for k in ("entity", "effect", "profile_id")}
+        findings = {} if news == {} else {**focus.get("findings", {}), **(news or {})}
+        finding_sources = {k: key if k in (news or {}) else focus["finding_sources"][k] for k in findings}
+        focus = {**focus, "findings": findings, "finding_sources": finding_sources}
         amount = budget(text)
-        if simulate:
-            if not rows[0]["profile"].get("scenario"):
+        if simulate or news is not None:
+            if simulate and not rows[0]["profile"].get("scenario"):
                 return unsimulated(focus["entity"]), focus
             amount = focus.get("budget")
             if amount is None:
                 return clarify("What is the single spending limit in whole units, for example $100?"), {
-                    **focus, "simulate": True}
+                    **focus, "simulate": simulate or focus.get("simulate", False)}
             inherited["budget"] = focus["sources"]["budget"]
         result = observation(request, rows[0], amount, focus.get("semantic"),
-                             simulate or focus.get("simulate", False))
+                             simulate or focus.get("simulate", False), findings, finding_sources)
         incident = key if focus.get("awaiting_budget") else focus["incident_id"]
+    elif current and not focus.get("choices") and "$" not in text and RESEMBLES.fullmatch(tidy(text)):
+        return clarify("I could not match that to one ruled-out or confirmed cause. Known causes of "
+                       f"{current['explain']['effect']}: {', '.join(causes(current))}."), focus
     else:
         result = parse(request, profiles)
         incident = key
@@ -88,12 +99,14 @@ def resolve(request, state, parse, workspace):
         language["corrects"] = result["corrects"] = corrects
         if language["profile_id"] == focus.get("profile_id") and focus.get("incident_id"):
             incident = language["incident_id"] = focus["incident_id"]
-    result.update(inherited=inherited, incident_id=incident, hypothetical=incident != key and not corrects)
+    result.update(inherited=inherited, incident_id=incident, hypothetical=incident != key and not corrects and news is None)
     sources = dict.fromkeys(("entity", "effect", "profile_id", "budget"), key)
     return result, dict(entity=content["entity"], effect=content["explain"]["effect"],
                         profile_id=language["profile_id"], semantic=language.get("semantic"),
                         budget=(content.get("simulation") or content["decision"])["budget"],
                         simulate="simulation" in content, sources={**sources, **inherited},
+                        findings=content["explain"].get("findings", {}),
+                        finding_sources=language.get("finding_sources", {}),
                         observation_id=key, incident_id=incident)
 
 

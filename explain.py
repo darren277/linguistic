@@ -68,6 +68,9 @@ def evidence(rows, workspace, plan_id):
     add("evidence", [obs, reflection, *facts, belief_id],
         f"Bayesian inference estimated possible causes of {effect} using the recorded causal links.",
         f"The system used the causal links for {effect} to estimate each cause's probability.")
+    if found := observation["explain"].get("findings"):
+        add("findings", [obs, belief_id], "Reported findings were used as evidence: " + ", ".join(
+            f"{name} {'confirmed' if present else 'ruled out'}" for name, present in found.items()) + ".")
     if simulated:
         add("method", [parent, plan_id], "Simulation estimated the action payoffs before optimization.",
             "The optimizer compared simulated payoffs.")

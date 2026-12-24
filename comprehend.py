@@ -4,6 +4,8 @@ from uuid import UUID, uuid5, NAMESPACE_URL
 
 from pydantic import BaseModel, Field
 
+from findings import extract, mentions, term_pattern
+
 
 class Question(BaseModel, extra="forbid"):
     workspace_id: str = Field(pattern=r"^[a-zA-Z0-9_-]{1,100}$")
@@ -20,15 +22,6 @@ def clarify(question):
 def unsimulated(entity):
     return clarify(f"No simulation scenario is configured for {entity}. "
                    "Should I use the recorded payoffs? If so, ask again without simulation.")
-
-
-def term_pattern(term):
-    pattern = r"[\s_-]+".join(re.escape(word) for word in re.split(r"[\s_-]+", term.strip()))
-    return re.compile(r"(?<!\w)" + pattern + r"(?!\w)", re.I)
-
-
-def mentions(text, term):
-    return term_pattern(term).search(text) is not None
 
 
 def budget(text):
@@ -57,6 +50,7 @@ def draft(request, profiles, choose, recall=None):
     text = request.text
     if not profiles:
         return clarify("Which workspace has a configured decision profile for this problem?")
+    text, reported = extract(text, profiles)
     matches = []
     entities = {}
     for row in profiles:
@@ -97,6 +91,9 @@ def draft(request, profiles, choose, recall=None):
                         key for link in best["associations"]["matches"] for key in link["supports"]})}
     row, = matches
     profile = row["profile"]
+    findings = reported.get(row["id"], {})
+    if findings is None:
+        return clarify(f"Which causes of {profile['explain']['effect']} are ruled out or confirmed?")
     selection = choose(
         "Classify the user's request. Choose recommend for an observed problem asking "
         "what to check or do first. Choose unclear for negation, speculation or unrelated "
@@ -111,17 +108,22 @@ def draft(request, profiles, choose, recall=None):
         result = clarify("What is the single spending limit in whole units, for example $100?")
         result["_focus"] = dict(entity=entity, effect=profile["explain"]["effect"],
                                 profile_id=row["id"], semantic=semantic, awaiting_budget=True, simulate=simulate,
+                                findings=findings, finding_sources=dict.fromkeys(findings, str(request.request_id)),
                                 sources=dict.fromkeys(("entity", "effect", "profile_id"), str(request.request_id)))
         return result
-    return observation(request, row, amount, semantic, simulate)
+    return observation(request, row, amount, semantic, simulate, findings)
 
 
-def observation(request, row, amount, semantic, simulate=False):
+def observation(request, row, amount, semantic, simulate=False, findings=None, finding_sources=None):
     profile = row["profile"]
     content = {"entity": profile["entity"], "explain": profile["explain"],
                "decision": {"budget": amount, "actions": profile["actions"]},
                "executive": {"mode": "adaptive", "max_stages": 3},
                "language": {"intent": "recommend", "profile_id": row["id"]}}
+    if findings:
+        content["explain"] = {**profile["explain"], "findings": findings}
+        content["language"]["finding_sources"] = (
+            finding_sources or dict.fromkeys(findings, str(request.request_id)))
     if simulate:
         # Simulated payoffs replace the recorded ones and need the fourth stage.
         del content["decision"]
