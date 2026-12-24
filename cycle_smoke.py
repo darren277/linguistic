@@ -38,7 +38,9 @@ submit("constraint.v1", dict(language_profile=dict(entity="Machine 42",
        aliases=["vibrating excessively", "excessive vibration"],
        explain=dict(effect=effect, leak=.02), actions=actions,
        scenario=dict(horizon=24, trials=2000, seed=42, actions=timed),
-       cause_terms=[dict(cause="bearing failure", aliases=["worn bearing"], requires=["bearing noise"])])))
+       cause_terms=[dict(cause="bearing failure", aliases=["worn bearing"], requires=["bearing noise"])],
+       action_terms=[dict(action="Check balance", aliases=["balancing"])],
+       learning=dict(cohort="demo", prior_weight=1))))
 for _ in range(80):
     rows = workspace(root + "/items")
     if len(rows) == 4 and all(r["status"] == "selected" for r in rows):

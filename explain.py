@@ -86,7 +86,10 @@ def evidence(rows, workspace, plan_id):
     if outcomes:
         event, = outcomes
         report = event["data"]["content"]["report"]
-        add("outcome", [event["id"]], f"The reported net outcome was {report['actual_net']} for {report['action'] or 'no action'}.")
+        if report["actual_net"] is None:
+            add("outcome", [event["id"]], f"An outcome without a net value was reported for {report['action'] or 'no action'}.")
+        else:
+            add("outcome", [event["id"]], f"The reported net outcome was {report['actual_net']} for {report['action'] or 'no action'}.")
     else:
         add("outcome", [plan_id], "No outcome was attached to this plan.", "The trace contains estimates only.")
     return lines, belief["content"].get("routing")

@@ -114,10 +114,11 @@ def draft(request, profiles, choose, recall=None):
     return observation(request, row, amount, semantic, simulate, findings)
 
 
-def observation(request, row, amount, semantic, simulate=False, findings=None, finding_sources=None):
+def observation(request, row, amount, semantic, simulate=False, findings=None, finding_sources=None, tried=()):
     profile = row["profile"]
+    actions = [a for a in profile["actions"] if a["name"] not in tried]
     content = {"entity": profile["entity"], "explain": profile["explain"],
-               "decision": {"budget": amount, "actions": profile["actions"]},
+               "decision": {"budget": amount, "actions": actions},
                "executive": {"mode": "adaptive", "max_stages": 3},
                "language": {"intent": "recommend", "profile_id": row["id"]}}
     if findings:
@@ -127,8 +128,12 @@ def observation(request, row, amount, semantic, simulate=False, findings=None, f
     if simulate:
         # Simulated payoffs replace the recorded ones and need the fourth stage.
         del content["decision"]
-        content["simulation"] = {"budget": amount, "scenario": profile["scenario"]}
+        scenario = profile["scenario"]
+        content["simulation"] = {"budget": amount, "scenario": {
+            **scenario, "actions": [a for a in scenario["actions"] if a["name"] not in tried]}}
         content["executive"]["max_stages"] = 4
+    if profile.get("learning"):
+        content.get("simulation", content)["learning"] = profile["learning"]
     if semantic:
         content["language"]["semantic"] = semantic
     obs = {"id": str(request.request_id), "workspace_id": request.workspace_id,
