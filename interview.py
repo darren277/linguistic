@@ -27,8 +27,12 @@ RESTART = re.compile(r"(?:start (?:over|again)|restart|(?:a )?new (?:patient|int
 NEGATED = re.compile(r"(?:\b(?:not|no|never|without|isn't|wasn't|don't|doesn't|didn't|aren't)\s+)(?:[\w']+\s+){0,3}$", re.I)
 
 
+def plain(text):
+    return re.sub(r"\s+", " ", text.replace("’", "'")).strip()
+
+
 def tidy(text):
-    return re.sub(r"\s+", " ", text.replace("’", "'")).strip().rstrip("?.!, ")
+    return plain(text).rstrip("?.!, ")
 
 
 def age(text):
@@ -106,7 +110,7 @@ def posterior(ws, observation, workspace):
 
 
 def latest(state):
-    return next((e["observation"] for e in reversed(state["log"]) if e["observation"]), state["opening"])
+    return state.get("at") or next((e["observation"] for e in reversed(state["log"]) if e["observation"]), state["opening"])
 
 
 def used(state):
@@ -135,6 +139,7 @@ def present(profile, state, odds, lead=""):
 
 def observe(request, profile, state, odds, findings, before, reading, lead):
     key, ws = str(request.request_id), request.workspace_id
+    state = {**state, "at": key}
     sources = [state["profile_id"], *([belief_id(ws, before)] if before else [])]
     content = dict(inference=network(odds, findings), interview=dict(
         conversation_id=request.conversation_id, findings={name: yes for name, _, yes in findings}, **reading))
@@ -143,22 +148,47 @@ def observe(request, profile, state, odds, findings, before, reading, lead):
         data=dict(content=content, derived_from=sources))), dict(interview=state)
 
 
+def answers(heard, log):
+    return {e["question"]: e["read_as"] for e in [*heard, *log] if e["read_as"] != "skipped"}
+
+
+def record(heard, log):
+    return [[e["question"], e["read_as"]] for e in [*heard, *log]]
+
+
+def switch(profile, old, new):
+    """Findings that turn a belief based on the old answers into one based on the new ones.
+
+    Each weighs the conditions by how much likelier the new answer is than the old one, so the saved belief
+    stays linked to the ones before it and comes out as if the new answers had been given all along.
+    """
+    findings = []
+    for q in sorted(old.keys() | new.keys()):
+        was, now = old.get(q), new.get(q)
+        if was != now:
+            rates = profile["questions"][q]["rates"]
+            fit = lambda a, c: {"yes": rates[c], "no": 1 - rates[c], None: 1.}[a]
+            weights = {c: fit(now, c) / fit(was, c) for c in rates}
+            findings.append((f"{profile['questions'][q]['text']} ({was or 'no answer'} became {now or 'no answer'})",
+                             {c: w / max(weights.values()) for c, w in weights.items()}, True))
+    return findings
+
+
 def begin(request, row, years, text, hear):
-    """Start from the age and whatever else the first message settles. hear is None when that should be skipped."""
+    """Start from the age and whatever else the first message settles."""
     profile, limit = row["profile"], row["profile"]["at_least"]
-    heard = hear(text, profile["questions"]) if hear else []
+    heard = hear(text, profile["questions"])
     state = dict(profile_id=row["id"], age=years, opening=str(request.request_id), heard=heard or [], log=[])
     if heard:
         lead = ("From your message I picked up: " + " ".join(f"{h['text']} {h['read_as'].capitalize()}." for h in heard)
-                + " Say \"you misread that\" if any of it is wrong. ")
+                + " If one is wrong, tell me which. Say \"you misread that\" to drop them all. ")
     else:
         lead = "I could only read the age and complaint from your message. " if heard is None else ""
     odds = {c: v["odds"] for c, v in profile["conditions"].items()}
     return observe(request, profile, state, odds, [
         (f"aged {limit['years']} or over", limit["rates"], years >= limit["years"]),
         *((h["text"], profile["questions"][h["question"]]["rates"], h["read_as"] == "yes") for h in state["heard"])],
-        None, dict(age=years, message=text, picked_up=state["heard"]), f"{profile['note']} {lead}" if hear else
-        "I dropped what I took from your first message, apart from the age. ")
+        None, dict(age=years, message=text, picked_up=state["heard"]), f"{profile['note']} {lead}")
 
 
 def turn(request, focus, workspace, reader):
@@ -203,22 +233,47 @@ def turn(request, focus, workspace, reader):
 
     def show(new, lead=""):
         return dict(present(profile, new, odds, lead), interview=new), dict(interview=new)
-    if UNDO.fullmatch(text):
-        if state.get("heard") and not state["log"] and not state.get("rechecking"):
-            return begin(request, row, state["age"], "", None)
-        if state.get("rechecking") or not state["log"]:
-            return show({k: v for k, v in state.items() if k != "rechecking"}, "Let me ask that again. ")
-        new = {k: v for k, v in state.items() if k not in ("done", "rechecking")} | dict(log=state["log"][:-1])
-        odds = posterior(ws, latest(new), workspace)
-        if odds is None:
-            return clarify("I lost track of this interview. Say start over to begin again."), focus
-        return show(new, "I dropped the last answer. ")
-    if state.get("done"):
-        return clarify("This interview is finished. Say go back to change the last answer, or start over for a new patient."), focus
-    if STOP.fullmatch(text):
-        return show({**state, "done": True})
 
-    q = best(profile, odds, used(state))
+    def move(heard, log, lead, done=False, **kept):
+        """Go to other answers than the ones the latest belief rests on."""
+        new = {k: v for k, v in state.items() if k not in ("done", "rechecking")} | dict(heard=heard, log=log, **kept)
+        if done or sum(e["observation"] is not None for e in log) >= profile["ask"]:
+            new["done"] = True
+        findings = switch(profile, answers(state.get("heard", []), state["log"]), answers(heard, log))
+        return observe(request, profile, new, odds, findings, before, dict(reply=request.text), lead) if findings else show(new, lead)
+    heard, log, fixed = state.get("heard", []), state["log"], state.get("fixed", [])
+    if UNDO.fullmatch(text):
+        if state.get("rechecking") or not (heard or log):
+            return show({k: v for k, v in state.items() if k != "rechecking"}, "Let me ask that again. ")
+        if fixed and fixed[-1]["after"] == record(heard, log):
+            return move(fixed[-1]["heard"], fixed[-1]["log"], "I put that back as it was. ", fixed=fixed[:-1])
+        if log:
+            return move(heard, log[:-1], "I dropped the last answer. ")
+        return move([], [], "I dropped what I took from your first message, apart from the age. ")
+    if not state.get("done") and STOP.fullmatch(text):
+        return show({**state, "done": True})
+    q = None if state.get("done") else best(profile, odds, used(state))
+    if not any(known.fullmatch(text) for known in (YES, NO, SKIP)) and not CONFUSED.fullmatch(plain(request.text)):
+        changes = reader.corrected(request.text, q and profile["questions"][q]["text"], [
+            {**e, "needs": profile["questions"][e["question"]].get("needs")} for e in [*heard, *log]],
+            [v["text"] for k, v in profile["questions"].items() if k != q and k not in used(state)])
+        if changes is None:
+            known = " ".join(f"{e['text']} {e['read_as'].capitalize()}." for e in [*heard, *log])
+            return show(state, f"That sounds like a correction, but I can't tell which answer you mean, so I changed nothing. I have: {known} "
+                               "Tell me the right answer to one of these, or answer the next question. ")
+        if changes:
+            def amend(entries):
+                return [dict(question=e["question"], text=e["text"], reply=request.text, read_as=changes[e["question"]],
+                             observation=str(request.request_id)) if e["question"] in changes else e
+                        for e in entries if changes.get(e["question"], "") is not None]
+            new = amend(heard), amend(log)
+            lead = " ".join(f"{profile['questions'][c]['text']} {now.capitalize() if now else 'Removed, so I may ask it'}." for c, now in changes.items())
+            return move(*new, f"I corrected that: {lead} Say \"you misread that\" to put it back. ",
+                        bool(state.get("done")) and None not in changes.values(),
+                        fixed=[*fixed, dict(after=record(*new), heard=heard, log=log)])
+    if state.get("done"):
+        return clarify("This interview is finished. Tell me if an answer is wrong, say go back to change the last one, "
+                       "or start over for a new patient."), focus
     if q is None:
         return show({**state, "done": True})
     asked, again = profile["questions"][q], state.get("rechecking")
@@ -227,7 +282,7 @@ def turn(request, focus, workspace, reader):
         new = {**state, "log": [*state["log"], dict(question=q, text=asked["text"], reply=request.text, read_as="skipped",
                                                     chance_of_yes=None, observation=None)]}
         return show(new, "Skipped. ")
-    if CONFUSED.fullmatch(re.sub(r"\s+", " ", request.text.replace("’", "'")).strip()):
+    if CONFUSED.fullmatch(plain(request.text)):
         return show({**state, "rechecking": True} if again else state, "Let me ask that again. A yes or no is fine, or say skip. ")
     p = 1. if YES.fullmatch(text) else 0. if NO.fullmatch(text) else reader.chance(asked["text"], request.text)
     if UNSURE[0] < p < UNSURE[1] and not again:

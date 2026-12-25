@@ -156,7 +156,15 @@ def said(text, question):
     return likelihoods(opening.messages(text, question), ("yes", "no", "none"))["yes"] >= opening.CONFIDENT
 
 
-READER = SimpleNamespace(chance=chance, hear=volunteered, said=said)
+def corrected(text, asked, recorded, others):
+    """Recorded answers that a reply changes. Without the embedding model, every reply answers the question."""
+    try:
+        return opening.corrected(text, asked, recorded, others, embed, likelihoods, chance)
+    except (OSError, ValueError, KeyError, IndexError):
+        return {}
+
+
+READER = SimpleNamespace(chance=chance, hear=volunteered, said=said, corrected=corrected)
 
 
 def workspace(path, payload=None, optional=False):

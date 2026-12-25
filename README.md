@@ -194,7 +194,10 @@ provider must return logprobs, which give the chance that a reply means yes.
 opening.py finds answers already given in the first message, using EMBEDDINGS_URL
 to shortlist questions. The first turn lists them in picked_up. If the message has
 none of the complaint's known phrases, the model decides whether it is about the
-complaint, but only in workspaces without language profiles. The stateless /ask
+complaint, but only in workspaces without language profiles. opening.py also reads
+corrections to recorded answers. A reply counts as one only if it is closer in meaning to
+a recorded question than to the one on screen, or uses its needs words, and the model
+reads it against the record. The interview state lists them under fixed. The stateless /ask
 path uses the known phrases only.
 
 ~~~powershell
