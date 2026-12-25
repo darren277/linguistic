@@ -1,8 +1,10 @@
 import json
+import math
 import time
 from dialogue import converse
 from itertools import chain as sequence
-from comprehend import Question, draft, chain
+from comprehend import Question, clarify, draft, chain
+import interview
 import os
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -99,6 +101,35 @@ def choose(system, choices, fields):
         raise ValueError("Invalid sentence plan")
     return plan
 
+
+READ = ("Decide whether the patient's reply means yes or no. Answer with one word: yes or no.",
+        "Question: Do you have trouble sleeping?\nPatient: I'm up staring at the ceiling every night.\nAnswer: yes\n\n"
+        "Question: Do you have trouble sleeping?\nPatient: Out like a light, every night.\nAnswer: no\n\n"
+        "Question: Do you have a pet at home?\nPatient: My two cats would be offended if I forgot them.\nAnswer: yes\n\n"
+        "Question: Do you have a pet at home?\nPatient: Never had one, I'm allergic.\nAnswer: no\n\n"
+        "Question: {question}\nPatient: {reply}\nAnswer:")
+
+
+def chance(question, reply):
+    """How likely it is that the reply means yes. Same prompt as ModularAI's evals/medical/read_replies.py."""
+    payload = {"model": MODEL, "temperature": 0, "max_tokens": 1, "logprobs": True, "top_logprobs": 20,
+               "messages": [{"role": "system", "content": READ[0]},
+                            {"role": "user", "content": READ[1].format(question=question, reply=reply)}]}
+    headers = {"Content-Type": "application/json"}
+    if key := os.getenv("LLM_API_KEY"):
+        headers["Authorization"] = "Bearer " + key
+    try:
+        result = read(Request(BASE + "/chat/completions", json.dumps(payload).encode(), headers), 60)
+        found = {"yes": 1e-9, "no": 1e-9}
+        for token in result["choices"][0]["logprobs"]["content"][0]["top_logprobs"]:
+            word = token["token"].strip().lower()
+            if word in found:
+                found[word] += math.exp(token["logprob"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        raise HTTPException(502, "Language provider unavailable or returned no reading")
+    return found["yes"] / (found["yes"] + found["no"])
+
+
 def workspace(path, payload=None, optional=False):
     try:
         url = WORKSPACE + path
@@ -130,7 +161,10 @@ def recall(ws, entity, phrase):
 @app.post("/comprehend")
 def comprehend(request: Question):
     if request.conversation_id:
-        return converse(request, True, workspace, parse, follow)
+        return converse(request, True, workspace, parse, follow, chance)
+    if any(interview.starts(request.text, r["profile"])
+           for r in workspace(f"/workspaces/{request.workspace_id}/interview-profiles")):
+        return clarify("This takes several questions. Ask again with a conversation_id and keep using it.")
     return parse(request, workspace(f"/workspaces/{request.workspace_id}/language-profiles"))
 
 
@@ -144,7 +178,7 @@ def parse(request, profiles):
 @app.post("/ask")
 def ask(request: Question):
     if request.conversation_id:
-        return converse(request, False, workspace, parse, follow)
+        return converse(request, False, workspace, parse, follow, chance)
     result = comprehend(request)
     if result["status"] != "ready":
         return result
@@ -154,10 +188,13 @@ def ask(request: Question):
 def follow(request, result):
     if not request.conversation_id:
         workspace("/items", result["observation"])
+    interviewing = "interview" in result
     simulate = "simulation" in result["observation"]["data"]["content"]
     route = "simulate_then_optimize" if simulate else "optimize"
     deadline = time.monotonic() + 25
-    for operation, key in sequence([("observation", request.request_id)], chain(request, simulate)):
+    for operation, key in sequence([("observation", request.request_id)], (
+            [("inference", interview.belief_id(request.workspace_id, request.request_id))] if interviewing
+            else chain(request, simulate))):
         while True:
             row = workspace(f"/workspaces/{request.workspace_id}/items/{key}", optional=True)
             if row and row["status"] != "pending":
@@ -167,6 +204,8 @@ def follow(request, result):
             time.sleep(0.4)
         if row["status"] != "selected":
             return {**result, "status": row["status"]}
+        if interviewing:
+            continue
         content = row["event"]["data"]["content"]
         if operation == "ontology" and content["noisy_or"]["status"] != "ready":
             return {**result, "status": "blocked", "reason": content["noisy_or"]["status"],
@@ -175,5 +214,7 @@ def follow(request, result):
             return {**result, "status": "blocked", "reason": content["routing"]["reason"]}
         if operation == "simulation" and row["event"]["type"] != "prediction.v1":
             return {**result, "status": "blocked", "reason": content["simulation"]["status"]}
+    if interviewing:
+        return interview.finish(request, result, workspace)
     answer = explain(Explain(workspace_id=request.workspace_id, plan_id=key))
     return {**result, **answer, "status": "answered"}

@@ -1,0 +1,228 @@
+"""Interview about one complaint: ask yes/no questions, read the replies, update the odds.
+
+Every answer becomes an observation whose Bayesian network starts from the previous belief, so the saved
+beliefs form a chain back to the first message. The next question is always worked out from the latest belief.
+"""
+import math
+import re
+from itertools import product
+from uuid import NAMESPACE_URL, uuid5
+
+from comprehend import clarify
+from findings import term_pattern
+
+UNSURE = (.1, .9)  # chance of yes between these is asked again
+BITS = ("bit 1", "bit 2", "bit 3")
+YES = re.compile(r"(?:yes|yeah|yep|yup|y|correct|that's right)", re.I)
+NO = re.compile(r"(?:no|nope|nah|n)", re.I)
+SKIP = re.compile(r"(?:skip(?: (?:it|this|that|this one|that one))?|pass|unsure|no idea|(?:i'm |i am )?not (?:really )?sure"
+                  r"|(?:i )?(?:don't|do not|dunno|can't say)(?: really)?(?: know)?)", re.I)
+UNDO = re.compile(r"(?:(?:please )?go back|undo(?: that)?|you misread (?:that|me|it)|you got that wrong"
+                  r"|that's (?:wrong|not right|not what i (?:meant|said)))", re.I)
+STOP = re.compile(r"(?:stop|finish|that's (?:all|enough)|(?:what's|give me|show me) the result|result)", re.I)
+CONFUSED = re.compile(r"(?:(?:sorry|um+|er+|wait|hang on),? )?(?:(?:what|why|how|which|who|huh|pardon|eh|come again|can you|could you|"
+                      r"do you mean|does that|is that)\b[^.!?]*\?+|(?:what|huh|pardon|sorry|come again|say (?:that|it) again)"
+                      r"|(?:i )?(?:don't|didn't|do not|did not) (?:understand|follow|get it|get that)\b[^.!?]*)[.!? ]*", re.I)
+RESTART = re.compile(r"(?:start (?:over|again)|restart|(?:a )?new (?:patient|interview))", re.I)
+NEGATED = re.compile(r"(?:\b(?:not|no|never|without|isn't|wasn't|don't|doesn't|didn't|aren't)\s+)(?:[\w']+\s+){0,3}$", re.I)
+
+
+def tidy(text):
+    return re.sub(r"\s+", " ", text.replace("’", "'")).strip().rstrip("?.!, ")
+
+
+def age(text):
+    """One age in years, or None. Never guess from durations or several numbers."""
+    stated = re.findall(r"\b(\d{1,3})(?:[- ]?(?:years?|yrs?)[- ]old\b| ?y/?o\b)", text, re.I) + re.findall(
+        r"\b(?:i'm|i am|he's|she's|he is|she is|aged?|age is)[: ]+(\d{1,3})\b(?!\s*(?:days?|weeks?|months?|hours?|minutes?|%|kg|years? into))",
+        text.replace("’", "'"), re.I)
+    whole = re.fullmatch(r"(\d{1,3})(?: ?(?:years?|yrs?))?", tidy(text), re.I)
+    stated += [whole[1]] if whole and not stated else []
+    return int(stated[0]) if len(set(stated)) == 1 and int(stated[0]) <= 120 else None
+
+
+def starts(text, profile):
+    text = text.replace("’", "'")
+    found = [m for t in profile["terms"] for m in term_pattern(t).finditer(text)]
+    return any(not NEGATED.search(text[:m.start()]) for m in found)
+
+
+# ---- Probability
+def network(odds, name, rates, present):
+    """Exactly one condition is present, so 3 yes/no bits name it and the finding depends on the bits."""
+    code = dict(zip(odds, product((True, False), repeat=3)))
+    spare = [bits for bits in product((True, False), repeat=3) if bits not in code.values()]
+
+    def table(values):
+        rows = [*((code[c], values[c]) for c in odds), *((bits, 0.) for bits in spare)]
+        return {"type": "binary", "parents": list(BITS), "conditional_probabilities": [
+            {"when": dict(zip(BITS, bits)), "probability_true": p} for bits, p in rows]}
+
+    def share(fixed):
+        total = sum(p for c, p in odds.items() if code[c][:len(fixed)] == fixed)
+        return min(1., sum(p for c, p in odds.items() if code[c][:len(fixed) + 1] == (*fixed, True)) / total) if total else 0.
+
+    variables = {BITS[0]: {"type": "binary", "probability_true": share(())}}
+    for i in (1, 2):
+        variables[BITS[i]] = {"type": "binary", "parents": list(BITS[:i]), "conditional_probabilities": [
+            {"when": dict(zip(BITS, fixed)), "probability_true": share(fixed)} for fixed in product((True, False), repeat=i)]}
+    for c in odds:
+        variables[c] = table({other: float(other == c) for other in odds})
+    variables[name] = table(rates)
+    return {"model_type": "bayesian_network", "variables": variables, "evidence": {name: present}, "query": list(odds)}
+
+
+def update(odds, rates, yes):
+    new = {c: p * (rates[c] if yes else 1 - rates[c]) for c, p in odds.items()}
+    total = sum(new.values())
+    return {c: p / total for c, p in new.items()}
+
+
+def best(profile, odds, asked):
+    """The question expected to leave the least uncertainty, averaged over its two answers."""
+    def doubt(p):
+        return -sum(v * math.log2(v) for v in p.values() if v > 0)
+
+    def left(q):
+        rates = profile["questions"][q]["rates"]
+        yes = sum(odds[c] * rates[c] for c in odds)
+        return yes * doubt(update(odds, rates, True)) + (1 - yes) * doubt(update(odds, rates, False))
+    return min((q for q in profile["questions"] if q not in asked), key=lambda q: round(left(q), 9), default=None)
+
+
+# ---- Dialogue
+def belief_id(ws, observation):
+    return str(uuid5(NAMESPACE_URL, f"modularai:inference:v1:{ws}:{observation}"))
+
+
+def posterior(ws, observation, workspace):
+    row = workspace(f"/workspaces/{ws}/items/{belief_id(ws, observation)}", optional=True)
+    if not row or row["status"] != "selected":
+        return None
+    return {c: p["true"] for c, p in row["event"]["data"]["content"]["result"]["posterior"].items()}
+
+
+def latest(state):
+    return next((e["observation"] for e in reversed(state["log"]) if e["observation"]), state["opening"])
+
+
+def present(profile, state, odds, lead=""):
+    """The next question, or the result when the questions run out."""
+    ranked = sorted(odds, key=lambda c: -odds[c])
+    answered = sum(e["observation"] is not None for e in state["log"])
+    q = None if state.get("done") or answered >= profile["ask"] else best(profile, odds, [e["question"] for e in state["log"]])
+    share = lambda c: f"{c} ({'under 1%' if odds[c] < .01 else 'over 99%' if odds[c] > .99 else f'{odds[c]:.0%}'})"
+    result = dict(complaint=profile["complaint"], answers=state["log"], note=profile["note"], likely=[
+        dict(condition=c, probability=round(odds[c], 4), dangerous=profile["conditions"][c]["dangerous"]) for c in ranked])
+    if q:
+        return dict(result, status="asking", question_id=q, number=answered + 1, of=profile["ask"],
+                    question=f"Question {answered + 1} of {profile['ask']}: {profile['questions'][q]['text']}",
+                    explanation=f"{lead}Likeliest so far: {share(ranked[0])}, then {share(ranked[1])}.")
+    danger = [share(c) for c in ranked[1:] if profile["conditions"][c]["dangerous"] and odds[c] >= .01]
+    return dict(result, status="assessed", explanation=(
+        f"{lead}After {answered} answer{'s' * (answered != 1)}, the likeliest condition is {share(ranked[0])}"
+        f"{', which is dangerous to miss' if profile['conditions'][ranked[0]]['dangerous'] else ''}. Next is {share(ranked[1])}. "
+        + (f"Other dangerous conditions still at 1% or more: {', '.join(danger)}. " if danger else
+           "In this model, every other dangerous condition is under 1%. ") + profile["note"]))
+
+
+def observe(request, profile, state, odds, name, rates, yes, before, reading, lead):
+    key, ws = str(request.request_id), request.workspace_id
+    sources = [state["profile_id"], *([belief_id(ws, before)] if before else [])]
+    content = dict(inference=network(odds, name, rates, yes), interview=dict(
+        conversation_id=request.conversation_id, finding=name, present=yes, **reading))
+    return dict(status="ready", interview=state, lead=lead, observation=dict(
+        id=key, workspace_id=ws, type="observation.v1", source="linguistic",
+        data=dict(content=content, derived_from=sources))), dict(interview=state)
+
+
+def begin(request, row, years):
+    profile, limit = row["profile"], row["profile"]["at_least"]
+    state = dict(profile_id=row["id"], age=years, opening=str(request.request_id), log=[])
+    odds = {c: v["odds"] for c, v in profile["conditions"].items()}
+    return observe(request, profile, state, odds, f"aged {limit['years']} or over", limit["rates"],
+                   years >= limit["years"], None, dict(age=years), f"{profile['note']} ")
+
+
+def turn(request, focus, workspace, chance):
+    """Handle one message, or return None to leave it to the decision dialogue."""
+    ws, text = request.workspace_id, tidy(request.text)
+    state = focus.get("interview")
+    rows = workspace(f"/workspaces/{ws}/interview-profiles")
+    if not rows:
+        return None
+    if state and RESTART.fullmatch(text):
+        return clarify("What is the complaint, and how old is the patient?"), {}
+    if state is None or state.get("done"):
+        matches = [r for r in rows if starts(request.text, r["profile"])]
+        if len(matches) == 1:
+            years = age(request.text)
+            if years is None:
+                return clarify("How old is the patient, in years?"), dict(interview=dict(waiting=matches[0]["id"]))
+            return begin(request, matches[0], years)
+        if state is None and (matches or workspace(f"/workspaces/{ws}/language-profiles")):
+            return (clarify("Which complaint should I ask about first?"), focus) if matches else None
+        if state is None:
+            return clarify("I can ask about " + " or ".join(r["profile"]["complaint"] for r in rows)
+                           + ". Describe the complaint and give the patient's age."), focus
+    row = next((r for r in rows if r["id"] == state.get("waiting", state.get("profile_id"))), None)
+    if row is None:
+        return clarify("That interview's profile is gone. Describe the complaint to start again."), {}
+    if "waiting" in state:
+        years = age(request.text)
+        return begin(request, row, years) if years is not None else (
+            clarify("Please give one age in years, for example 34."), focus)
+
+    profile, before = row["profile"], latest(state)
+    odds = posterior(ws, before, workspace)
+    if odds is None:
+        return clarify("I lost track of this interview. Say start over to begin again."), focus
+
+    def show(new, lead=""):
+        return dict(present(profile, new, odds, lead), interview=new), dict(interview=new)
+    if UNDO.fullmatch(text):
+        if state.get("rechecking") or not state["log"]:
+            return show({k: v for k, v in state.items() if k != "rechecking"}, "Let me ask that again. ")
+        new = {k: v for k, v in state.items() if k not in ("done", "rechecking")} | dict(log=state["log"][:-1])
+        odds = posterior(ws, latest(new), workspace)
+        if odds is None:
+            return clarify("I lost track of this interview. Say start over to begin again."), focus
+        return show(new, "I dropped the last answer. ")
+    if state.get("done"):
+        return clarify("This interview is finished. Say go back to change the last answer, or start over for a new patient."), focus
+    if STOP.fullmatch(text):
+        return show({**state, "done": True})
+
+    q = best(profile, odds, [e["question"] for e in state["log"]])
+    if q is None:
+        return show({**state, "done": True})
+    asked, again = profile["questions"][q], state.get("rechecking")
+    state = {k: v for k, v in state.items() if k != "rechecking"}
+    if SKIP.fullmatch(text):
+        new = {**state, "log": [*state["log"], dict(question=q, text=asked["text"], reply=request.text, read_as="skipped",
+                                                    chance_of_yes=None, observation=None)]}
+        return show(new, "Skipped. ")
+    if CONFUSED.fullmatch(re.sub(r"\s+", " ", request.text.replace("’", "'")).strip()):
+        return show({**state, "rechecking": True} if again else state, "Let me ask that again. A yes or no is fine, or say skip. ")
+    p = 1. if YES.fullmatch(text) else 0. if NO.fullmatch(text) else chance(asked["text"], request.text)
+    if UNSURE[0] < p < UNSURE[1] and not again:
+        reply = dict(status="asking", question_id=q, rechecking=True, note=profile["note"],
+                     question=f"I'm not sure I followed. Please answer yes or no: {asked['text']}")
+        return reply, dict(interview={**state, "rechecking": True})
+    yes, read_as = p >= .5, "yes" if p >= .5 else "no"
+    entry = dict(question=q, text=asked["text"], reply=request.text, read_as=read_as, chance_of_yes=round(p, 3),
+                 observation=str(request.request_id))
+    new = {**state, "log": [*state["log"], entry]}
+    if sum(e["observation"] is not None for e in new["log"]) >= profile["ask"]:
+        new["done"] = True
+    return observe(request, profile, new, odds, asked["text"], asked["rates"], yes, before,
+                   dict(question_id=q, reply=request.text, chance_of_yes=round(p, 3)), f"I read that as {read_as}. ")
+
+
+def finish(request, result, workspace):
+    """Turn the new belief into the next question or the result."""
+    state = result["interview"]
+    profile = workspace(f"/workspaces/{request.workspace_id}/items/{state['profile_id']}")["event"]["data"]["content"]["interview_profile"]
+    odds = posterior(request.workspace_id, request.request_id, workspace)
+    kept = {k: v for k, v in result.items() if k not in ("observation", "lead")}
+    return {**kept, **present(profile, state, odds, result["lead"]), "belief_id": belief_id(request.workspace_id, request.request_id)}

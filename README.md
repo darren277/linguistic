@@ -182,6 +182,19 @@ decisions contribute trials but keep using the recorded payoffs.
 These reports have no actual_net, so their net_error is null. Post to the
 episode's outcome endpoint instead to include a measured value.
 
+## Interviews
+
+interview.py handles workspaces with an interview_profile (see Interview about
+symptoms in the ModularAI README). It needs a conversation_id. A turn returns
+asking with a question, or assessed with the result. likely lists every condition
+with its probability, answers lists each reply and how it was read, and note must
+be shown to the user. Workspaces without such a profile behave as before. The
+provider must return logprobs, which give the chance that a reply means yes.
+
+~~~powershell
+docker compose --profile language exec -T linguistic python test_interview.py
+~~~
+
 ## Semantic fallback
 
 Run ModularAI with the semantic, language and simulation profiles to enable

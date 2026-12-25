@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from comprehend import budget, clarify, observation, unsimulated
 from attention import CORRECTION, remember, select
 from findings import ASK, RESEMBLES, RETRACT, causes, follow_up, mentions, tidy
+import interview
 import outcomes
 
 HISTORY = re.compile(
@@ -23,9 +24,11 @@ SIMULATE = re.compile(
     r"(?:,? please)?", re.I)
 
 
-def resolve(request, state, parse, workspace):
+def resolve(request, state, parse, workspace, chance):
     ws, key = request.workspace_id, str(request.request_id)
     focus = state["focus"]
+    if handled := interview.turn(request, focus, workspace, chance):
+        return handled
     text = request.text.strip().rstrip("?.!").strip()
     correction = CORRECTION.match(text)
     if correction:
@@ -128,7 +131,7 @@ def resolve(request, state, parse, workspace):
                         observation_id=key, incident_id=incident)
 
 
-def converse(request, preview, workspace, parse, follow):
+def converse(request, preview, workspace, parse, follow, chance):
     root = f"/workspaces/{request.workspace_id}/conversations/{request.conversation_id}"
     path = f"{root}/turns/{request.request_id}"
     question = request.model_dump(mode="json")
@@ -141,7 +144,7 @@ def converse(request, preview, workspace, parse, follow):
         rev = state["revision"]
         if state["pending"] or request.expected_revision not in (None, rev):
             raise HTTPException(409, "Conversation busy or stale revision")
-        result, focus = resolve(request, state, parse, workspace)
+        result, focus = resolve(request, state, parse, workspace, chance)
         focus = remember(state["focus"], focus)
         if result["status"] == "needs_clarification":
             focus = {**focus, "clarification": result["question"], "clarification_id": str(request.request_id)}
