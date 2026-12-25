@@ -24,10 +24,10 @@ SIMULATE = re.compile(
     r"(?:,? please)?", re.I)
 
 
-def resolve(request, state, parse, workspace, chance):
+def resolve(request, state, parse, workspace, reader):
     ws, key = request.workspace_id, str(request.request_id)
     focus = state["focus"]
-    if handled := interview.turn(request, focus, workspace, chance):
+    if handled := interview.turn(request, focus, workspace, reader):
         return handled
     text = request.text.strip().rstrip("?.!").strip()
     correction = CORRECTION.match(text)
@@ -131,7 +131,7 @@ def resolve(request, state, parse, workspace, chance):
                         observation_id=key, incident_id=incident)
 
 
-def converse(request, preview, workspace, parse, follow, chance):
+def converse(request, preview, workspace, parse, follow, reader):
     root = f"/workspaces/{request.workspace_id}/conversations/{request.conversation_id}"
     path = f"{root}/turns/{request.request_id}"
     question = request.model_dump(mode="json")
@@ -144,7 +144,7 @@ def converse(request, preview, workspace, parse, follow, chance):
         rev = state["revision"]
         if state["pending"] or request.expected_revision not in (None, rev):
             raise HTTPException(409, "Conversation busy or stale revision")
-        result, focus = resolve(request, state, parse, workspace, chance)
+        result, focus = resolve(request, state, parse, workspace, reader)
         focus = remember(state["focus"], focus)
         if result["status"] == "needs_clarification":
             focus = {**focus, "clarification": result["question"], "clarification_id": str(request.request_id)}

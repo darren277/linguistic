@@ -4,7 +4,10 @@ import time
 from dialogue import converse
 from itertools import chain as sequence
 from comprehend import Question, clarify, draft, chain
+from types import SimpleNamespace
+
 import interview
+import opening
 import os
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -102,6 +105,7 @@ def choose(system, choices, fields):
     return plan
 
 
+EMBEDDINGS = os.getenv("EMBEDDINGS_URL", "http://embeddings:8080/v1").rstrip("/")
 READ = ("Decide whether the patient's reply means yes or no. Answer with one word: yes or no.",
         "Question: Do you have trouble sleeping?\nPatient: I'm up staring at the ceiling every night.\nAnswer: yes\n\n"
         "Question: Do you have trouble sleeping?\nPatient: Out like a light, every night.\nAnswer: no\n\n"
@@ -110,24 +114,49 @@ READ = ("Decide whether the patient's reply means yes or no. Answer with one wor
         "Question: {question}\nPatient: {reply}\nAnswer:")
 
 
-def chance(question, reply):
-    """How likely it is that the reply means yes. Same prompt as ModularAI's evals/medical/read_replies.py."""
-    payload = {"model": MODEL, "temperature": 0, "max_tokens": 1, "logprobs": True, "top_logprobs": 20,
-               "messages": [{"role": "system", "content": READ[0]},
-                            {"role": "user", "content": READ[1].format(question=question, reply=reply)}]}
+def likelihoods(messages, words):
+    """How likely the model is to start its answer with each word."""
+    payload = {"model": MODEL, "temperature": 0, "max_tokens": 1, "logprobs": True, "top_logprobs": 20, "messages": messages}
     headers = {"Content-Type": "application/json"}
     if key := os.getenv("LLM_API_KEY"):
         headers["Authorization"] = "Bearer " + key
     try:
         result = read(Request(BASE + "/chat/completions", json.dumps(payload).encode(), headers), 60)
-        found = {"yes": 1e-9, "no": 1e-9}
+        found = dict.fromkeys(words, 1e-9)
         for token in result["choices"][0]["logprobs"]["content"][0]["top_logprobs"]:
             word = token["token"].strip().lower()
             if word in found:
                 found[word] += math.exp(token["logprob"])
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         raise HTTPException(502, "Language provider unavailable or returned no reading")
-    return found["yes"] / (found["yes"] + found["no"])
+    return {word: p / sum(found.values()) for word, p in found.items()}
+
+
+def chance(question, reply):
+    """How likely it is that the reply means yes. Same prompt as ModularAI's evals/medical/read_replies.py."""
+    return likelihoods([{"role": "system", "content": READ[0]},
+                        {"role": "user", "content": READ[1].format(question=question, reply=reply)}], ("yes", "no"))["yes"]
+
+
+def embed(texts):
+    rows = read(Request(EMBEDDINGS + "/embeddings", json.dumps({"input": texts}).encode(), {"Content-Type": "application/json"}), 60)
+    return [row["embedding"] for row in sorted(rows["data"], key=lambda row: row["index"])]
+
+
+def volunteered(text, questions):
+    """Answers given in the first message, or None when the embedding model cannot be reached."""
+    try:
+        return opening.pick(text, questions, embed, likelihoods)
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
+
+
+def said(text, question):
+    """Whether the first message clearly answers yes."""
+    return likelihoods(opening.messages(text, question), ("yes", "no", "none"))["yes"] >= opening.CONFIDENT
+
+
+READER = SimpleNamespace(chance=chance, hear=volunteered, said=said)
 
 
 def workspace(path, payload=None, optional=False):
@@ -161,7 +190,7 @@ def recall(ws, entity, phrase):
 @app.post("/comprehend")
 def comprehend(request: Question):
     if request.conversation_id:
-        return converse(request, True, workspace, parse, follow, chance)
+        return converse(request, True, workspace, parse, follow, READER)
     if any(interview.starts(request.text, r["profile"])
            for r in workspace(f"/workspaces/{request.workspace_id}/interview-profiles")):
         return clarify("This takes several questions. Ask again with a conversation_id and keep using it.")
@@ -178,7 +207,7 @@ def parse(request, profiles):
 @app.post("/ask")
 def ask(request: Question):
     if request.conversation_id:
-        return converse(request, False, workspace, parse, follow, chance)
+        return converse(request, False, workspace, parse, follow, READER)
     result = comprehend(request)
     if result["status"] != "ready":
         return result

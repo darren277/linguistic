@@ -191,6 +191,12 @@ with its probability, answers lists each reply and how it was read, and note mus
 be shown to the user. Workspaces without such a profile behave as before. The
 provider must return logprobs, which give the chance that a reply means yes.
 
+opening.py finds answers already given in the first message, using EMBEDDINGS_URL
+to shortlist questions. The first turn lists them in picked_up. If the message has
+none of the complaint's known phrases, the model decides whether it is about the
+complaint, but only in workspaces without language profiles. The stateless /ask
+path uses the known phrases only.
+
 ~~~powershell
 docker compose --profile language exec -T linguistic python test_interview.py
 ~~~
